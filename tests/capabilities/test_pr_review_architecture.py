@@ -176,3 +176,168 @@ def test_real_cli_rejects_empty_publication_and_recovers_with_visible_text(tmp_p
     result_path.write_text(json.dumps(result))
     main(args)
     assert json.loads(capsys.readouterr().out)["ok"]
+
+
+def test_pseudo_refactor_signals_detect_all_three_anti_patterns_and_stay_clear_on_real_subtraction():
+    from loopx.capabilities.pr_review_queue.architecture_assessment import (
+        assess_pr_pseudo_refactor_signals,
+    )
+
+    # 1. Additive-only pseudo-refactor: claims refactor/unify, 0 deleted files, +240/-20 net +220
+    additive = assess_pr_pseudo_refactor_signals(
+        {
+            "title": "refactor: unify context strategy layer",
+            "headRefName": "codex/unify-context",
+            "files": [
+                {"path": "loopx/core/new_adapter.py", "additions": 220, "deletions": 0},
+                {"path": "loopx/core/old_adapter.py", "additions": 20, "deletions": 20},
+            ],
+        }
+    )
+    assert additive["status"] == "flagged"
+    assert [s["id"] for s in additive["signals"]] == ["additive_only_pseudo_refactor"]
+
+    # Negative: genuine subtraction deleting old files is clean
+    real_subtraction = assess_pr_pseudo_refactor_signals(
+        {
+            "title": "refactor(control-plane): retire 6 leaf twin modules",
+            "files": [
+                {"path": "loopx/control_plane/old_leaf.py", "additions": 0, "deletions": 200},
+                {"path": "loopx/control_plane/owner.py", "additions": 180, "deletions": 10},
+            ],
+        }
+    )
+    assert real_subtraction["status"] == "clear"
+
+    # Negative: ordinary feature addition without refactor/retire claim is clean
+    feature = assess_pr_pseudo_refactor_signals(
+        {
+            "title": "feat(cli): add diagnostic command",
+            "headRefName": "codex/add-diag-cmd",
+            "files": [{"path": "loopx/cli_commands/diag.py", "additions": 300, "deletions": 0}],
+        }
+    )
+    assert feature["status"] == "clear"
+
+    # 2. Mechanical Mixin/helper split adding glue lines under 2,000-line cap
+    mixin_split = assess_pr_pseudo_refactor_signals(
+        {
+            "title": "chore: split big module",
+            "files": [
+                {"path": "loopx/pkg/big_module.py", "additions": 10, "deletions": 120},
+                {"path": "loopx/pkg/big_module_mixin.py", "additions": 160, "deletions": 0},
+            ],
+        }
+    )
+    assert mixin_split["status"] == "flagged"
+    assert [s["id"] for s in mixin_split["signals"]] == ["mechanical_mixin_glue_split"]
+
+    # Negative: genuine split that shrinks total package lines is clean
+    shrinking_split = assess_pr_pseudo_refactor_signals(
+        {
+            "title": "chore: extract shared helper",
+            "files": [
+                {"path": "loopx/pkg/big_module.py", "additions": 5, "deletions": 200},
+                {"path": "loopx/pkg/big_module_helpers.py", "additions": 140, "deletions": 0},
+            ],
+        }
+    )
+    assert shrinking_split["status"] == "clear"
+
+    # 3. Un-squashed branch-history pollution (merge commit + large diff)
+    polluted = assess_pr_pseudo_refactor_signals(
+        {
+            "title": "fix: small adjustment",
+            "changedFiles": 30,
+            "additions": 1200,
+            "deletions": 500,
+            "commits": [
+                {"oid": "1" * 40, "messageHeadline": "feat: initial"},
+                {"oid": "2" * 40, "messageHeadline": "Merge branch 'main' into codex/x"},
+            ],
+        }
+    )
+    assert polluted["status"] == "flagged"
+    assert [s["id"] for s in polluted["signals"]] == ["branch_history_pollution_diff"]
+
+
+def test_flagged_pseudo_refactor_blocks_blind_approve_and_requires_block_or_published_rebuttal():
+    packet, result = _architecture_review("retain")
+    # Flag the PR as an additive-only pseudo-refactor inside the packet item.
+    packet["pull_requests"][0].update(
+        title="refactor: unify old runtime path",
+        key_files=[
+            {"path": "loopx/core/new_layer.py", "additions": 260, "deletions": 0},
+            {"path": "loopx/core/existing.py", "additions": 10, "deletions": 20},
+        ],
+    )
+    checked = check_review_result(packet, result)
+    assert f"{KEY}:pseudo_refactor_signal_unaddressed:additive_only_pseudo_refactor" in checked["approval_blockers"]
+    assert "approval_contradicts_evidence" in checked["errors"]
+
+    # not_applicable cannot bypass a flagged pseudo-refactor either.
+    na_result = copy.deepcopy(result)
+    na_result["evidence"]["change_proportionality"]["architecture_assessment"] = {
+        "decision": "not_applicable",
+        "reason": "Local change only.",
+    }
+    na_checked = check_review_result(packet, na_result)
+    assert f"{KEY}:pseudo_refactor_not_applicable_blocked" in na_checked["approval_blockers"]
+
+    # Blocking with simplify_now + REQUEST_CHANGES succeeds cleanly.
+    block_result = copy.deepcopy(result)
+    block_result["evidence"]["change_proportionality"]["architecture_assessment"]["decision"] = "simplify_now"
+    block_result["verdict"] = "REQUEST_CHANGES"
+    block_result["review_body"] = block_result["review_body"].replace(
+        "English verdict: APPROVE", "English verdict: REQUEST_CHANGES"
+    )
+    assert check_review_result(packet, block_result)["ok"]
+
+    # Private-only rebuttal fails publication check; publishing it in 改动思路 clears the gate.
+    rebuttal = "旧入口保留由外部协议兼容期约束，非伪重构膨胀，下一步在 v1 下线。"
+    result["evidence"]["change_proportionality"]["architecture_assessment"]["pseudo_refactor_rebuttal"] = rebuttal
+    unpublished = check_review_result(packet, result)
+    assert "review_body:architecture_not_published:pseudo_refactor_rebuttal" in unpublished["errors"]
+    result["review_body"] = result["review_body"].replace("## 改动思路\n", f"## 改动思路\n\n{rebuttal}\n")
+    assert check_review_result(packet, result)["approval_consistent"]
+
+
+def test_pr_review_packet_surfaces_pseudo_refactor_signals_and_escalates_risk():
+    from loopx.pr_review import build_pr_review_packet
+
+    pr = {
+        "number": 999,
+        "title": "refactor: consolidate handler without deleting old path",
+        "url": "https://github.com/example/repo/pull/999",
+        "state": "OPEN",
+        "isDraft": False,
+        "headRefName": "codex/consolidate-handler",
+        "headRefOid": "b" * 40,
+        "baseRefName": "main",
+        "baseRefOid": "c" * 40,
+        "author": {"login": "tester"},
+        "createdAt": "2026-12-08T00:00:00Z",
+        "updatedAt": "2026-12-08T00:00:00Z",
+        "changedFiles": 2,
+        "additions": 240,
+        "deletions": 10,
+        "files": [
+            {"path": "loopx/core/new_handler.py", "additions": 230, "deletions": 0},
+            {"path": "loopx/core/old_handler.py", "additions": 10, "deletions": 10},
+        ],
+        "commits": [{"oid": "b" * 40, "messageHeadline": "refactor: consolidate handler"}],
+        "reviews": [],
+        "statusCheckRollup": [],
+    }
+    packet = build_pr_review_packet(
+        pull_requests=[pr],
+        repository="example/repo",
+        limit=10,
+        source="test",
+        wait_for_ci=False,
+    )
+    row = packet["pull_requests"][0]
+    assert row["pseudo_refactor_signals"]["status"] == "flagged"
+    assert row["review_plan"]["applicability"]["pseudo_refactor_flagged"] is True
+    assert row["main_regression_analysis"]["risk_level"] == "high"
+    assert any("additive_only_pseudo_refactor" in note for note in row["risk_notes"])

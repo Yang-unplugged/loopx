@@ -31,6 +31,9 @@ from .capabilities.pr_review_queue.github_source import run_gh_json as _run_gh_j
 from .capabilities.pr_review_queue.github_source import (
     attach_pr_review_details_concurrently as _attach_pr_review_details_concurrently,
 )
+from .capabilities.pr_review_queue.architecture_assessment import (
+    assess_pr_pseudo_refactor_signals,
+)
 from .capabilities.pr_review_queue.check_attempts import latest_check_attempts
 from .capabilities.pr_review_queue.scheduling import is_owner_authored
 from .capabilities.pr_review_queue.visual_assessment import (
@@ -641,6 +644,15 @@ def _main_regression_analysis(pr: dict[str, Any], files: list[dict[str, Any]], *
         level = "medium"
     else:
         level = "low"
+    pseudo_refactor = assess_pr_pseudo_refactor_signals(pr, files)
+    if pseudo_refactor["status"] == "flagged":
+        level = "high"
+        for sig in pseudo_refactor["signals"]:
+            bug_risks.insert(0, str(sig["reason"]))
+        verification_focus.insert(
+            0,
+            "Verify real entrypoint/code retirement, reject glue-adding Mixin splits, and require squashed exact-scope history before approving.",
+        )
 
     return {
         "schema_version": "main_regression_analysis_v0",
@@ -748,6 +760,10 @@ def _risk_notes(pr: dict[str, Any], files: list[dict[str, Any]], *, wait_for_ci:
     checks = _checks(pr)
     if wait_for_ci and checks.get("failures"):
         notes.append("Failing status checks block a clean merge decision.")
+    pseudo_refactor = assess_pr_pseudo_refactor_signals(pr, files)
+    if pseudo_refactor["status"] == "flagged":
+        for sig in pseudo_refactor["signals"]:
+            notes.append(f"Pseudo-refactor guardrail [{sig['id']}]: {sig['reason']}")
     return notes
 
 
@@ -1036,6 +1052,7 @@ def _normalize_pr(
         },
         "areas": _area_counts(files),
         "key_files": files[:10],
+        "pseudo_refactor_signals": assess_pr_pseudo_refactor_signals(pr, files),
         "pr_body_visual_evidence": assess_pr_body_visual_evidence(
             pr.get("body"),
             [str(entry.get("path") or "") for entry in files],
