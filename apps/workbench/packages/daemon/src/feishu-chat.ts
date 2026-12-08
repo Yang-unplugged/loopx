@@ -41,7 +41,11 @@ const MAX_INBOUND = 8_000;
 const SETUP_TIMEOUT_MS = 10 * 60_000;
 const object = (v: unknown): Record<string, any> => v && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, any> : {};
 
-interface Options { executable?: string; env?: NodeJS.ProcessEnv; timeoutMs?: number; retryMs?: number; setupTimeoutMs?: number; now?: () => number }
+interface Options {
+  executable?: string; env?: NodeJS.ProcessEnv; timeoutMs?: number; retryMs?: number; setupTimeoutMs?: number; now?: () => number;
+  /** A waiting or failure notice this chat was to deliver, but could not: another channel may say it. */
+  onCarryFailed?: (ev: StoredEvent) => void;
+}
 type Inbound = { messageId: string; chatId: string; text: string; sender: string; parent: string | null };
 
 /** Pull the first message_id out of a send response, whichever envelope the CLI wrapped it in. */
@@ -390,17 +394,17 @@ export class FeishuChat {
     if (started?.data.background || ev.data.silent === true) return;
     const origin = turnOrigin(started ?? { data: ev.data });
     if (origin.imported || origin.fromTerminal || origin.control || ev.data.imported || ev.data.fromTerminal || end?.imported || end?.fromTerminal) return;
-    let target = ev.turnId ? this.bound.get(ev.turnId) : undefined;
-    // A turn started on the web is only echoed if asked for, and only in a thread that began here.
-    if (!target && this.getSettings().echoWeb && this.store.feishuLastOf(threadId) && !ev.data.quiet) target = this.store.feishuLastOf(threadId) ?? undefined;
+    const target = this.targetOf(threadId, ev.turnId, Boolean(ev.data.quiet));
     if (!target) return;
     const title = this.store.getThread(threadId)?.title ?? '';
+    // A notice the push stood back for has to reach the person somehow, whoever ends up saying it.
+    const carried = (sent: boolean) => { if (!sent) this.options.onCarryFailed?.(ev); };
     if (waiting) {
       if (this.told.has(`${threadId}:${ev.turnId}`)) return;
       this.told.add(`${threadId}:${ev.turnId}`);
       if (this.told.size > 500) this.told.delete(this.told.values().next().value!);
       const kind = ev.type === 'approval.request' ? '等你批准' : '等你回答';
-      void this.reply(target, `[LoopX] ${kind}${this.link(threadId) || '\n请回到 LoopX 处理。'}`, `${threadId}:${ev.seq}`, threadId, title);
+      void this.reply(target, `[LoopX] ${kind}${this.link(threadId) || '\n请回到 LoopX 处理。'}`, `${threadId}:${ev.seq}`, threadId, title).then(carried);
       return;
     }
     if (!end) return;
@@ -413,11 +417,30 @@ export class FeishuChat {
       if (answer.length > MAX_REPLY) body += `\n\n…（已截断）${this.link(threadId)}`;
     } else if (end.outcome === 'cancelled') body = '[LoopX] 已停止。';
     else body = `[LoopX] 这一轮没跑完${end.message ? `：${String(end.message).slice(0, 500)}` : ''}${this.link(threadId)}`;
-    void this.reply(target, body, `${threadId}:${ev.seq}`, threadId, title);
+    void this.reply(target, body, `${threadId}:${ev.seq}`, threadId, title).then(carried);
   }
 
-  /** One reply, retried twice. The key keeps a retry from posting the same answer twice. */
-  private async reply(to: string, body: string, key: string, threadId: string | null, title: string): Promise<void> {
+  /**
+   * True when this chat itself announces a waiting or failure event of that turn, so that a push
+   * would say the same news twice. Only while messages are coming in: with the connection down
+   * the push takes over. A turn gets one waiting notice here; the next question in it is the push's.
+   */
+  isCoveringTurn(event: { threadId: string; turnId: string | null; news: 'waiting' | 'failure'; quiet: boolean }): boolean {
+    if (this.stopped || !this.getSettings().enabled || this.realtime !== 'live') return false;
+    if (event.news === 'waiting' && this.told.has(`${event.threadId}:${event.turnId}`)) return false;
+    return this.targetOf(event.threadId, event.turnId, event.quiet) !== null;
+  }
+
+  /** The Feishu message a waiting or finished turn is answered to; null for a turn this chat does not carry. */
+  private targetOf(threadId: string, turnId: string | null, quiet: boolean): string | null {
+    let target = turnId ? this.bound.get(turnId) : undefined;
+    // A turn started on the web is only echoed if asked for, and only in a thread that began here.
+    if (!target && this.getSettings().echoWeb && this.store.feishuLastOf(threadId) && !quiet) target = this.store.feishuLastOf(threadId) ?? undefined;
+    return target ?? null;
+  }
+
+  /** One reply, retried twice. The key keeps a retry from posting the same answer twice. True once it is out. */
+  private async reply(to: string, body: string, key: string, threadId: string | null, title: string): Promise<boolean> {
     const record = this.record(key, 'out', threadId, title, 'failed');
     // A stable key per answer: a retry, or the same event seen twice, cannot post it twice.
     const idempotency = createHash('sha1').update(key).digest('hex').slice(0, 40);
@@ -427,12 +450,13 @@ export class FeishuChat {
         const sent = sentMessageId(out);
         if (sent && threadId) this.store.feishuLink(sent, null, threadId);
         record.result = 'sent'; record.reason = null;
-        return;
+        return true;
       } catch (e) {
         record.reason = (e as Error).message;
         if (attempt < 2) await new Promise(r => { const t = setTimeout(r, (this.options.retryMs ?? 1000) * (attempt + 1)); t.unref(); });
       }
     }
+    return false;
   }
 
   /** Bind an automatic reply-recovery turn to the original Feishu message after daemon restart. */
