@@ -351,7 +351,7 @@ export class FeishuChat {
         const created = await this.manager.createThread({ agent: settings.agent, cwd: settings.cwd, title });
         threadId = created.id;
       } else title = this.store.getThread(threadId)?.title ?? title;
-      this.store.feishuLink(message.messageId, message.chatId, threadId);
+      this.store.feishuLink(message.messageId, message.chatId, threadId, message.sender);
       this.record(message.messageId, 'in', threadId, title, 'received');
       void this.run(['im', 'reactions', 'create', '--params', JSON.stringify({ message_id: message.messageId }), '--data', JSON.stringify({ reaction_type: { emoji_type: 'OnIt' } }), '--as', 'bot']).catch(() => undefined);
       const list = this.awaiting.get(threadId) ?? [];
@@ -420,15 +420,12 @@ export class FeishuChat {
     void this.reply(target, body, `${threadId}:${ev.seq}`, threadId, title).then(carried);
   }
 
-  /**
-   * True when this chat itself announces a waiting or failure event of that turn, so that a push
-   * would say the same news twice. Only while messages are coming in: with the connection down
-   * the push takes over. A turn gets one waiting notice here; the next question in it is the push's.
-   */
-  isCoveringTurn(event: { threadId: string; turnId: string | null; news: 'waiting' | 'failure'; quiet: boolean }): boolean {
-    if (this.stopped || !this.getSettings().enabled || this.realtime !== 'live') return false;
-    if (event.news === 'waiting' && this.told.has(`${event.threadId}:${event.turnId}`)) return false;
-    return this.targetOf(event.threadId, event.turnId, event.quiet) !== null;
+  /** The recipient of the message this chat will reply to. Older links may have no known recipient. */
+  coveringRecipient(event: { threadId: string; turnId: string | null; news: 'waiting' | 'failure'; quiet: boolean }): string | null {
+    if (this.stopped || !this.getSettings().enabled || this.realtime !== 'live') return null;
+    if (event.news === 'waiting' && this.told.has(`${event.threadId}:${event.turnId}`)) return null;
+    const target = this.targetOf(event.threadId, event.turnId, event.quiet);
+    return target ? this.store.feishuRecipientOf(target) : null;
   }
 
   /** The Feishu message a waiting or finished turn is answered to; null for a turn this chat does not carry. */
@@ -448,7 +445,7 @@ export class FeishuChat {
       try {
         const out = await this.run(['im', '+messages-reply', '--message-id', to, '--markdown', '-', '--as', 'bot', '--idempotency-key', idempotency], body);
         const sent = sentMessageId(out);
-        if (sent && threadId) this.store.feishuLink(sent, null, threadId);
+        if (sent && threadId) this.store.feishuLink(sent, null, threadId, this.store.feishuRecipientOf(to));
         record.result = 'sent'; record.reason = null;
         return true;
       } catch (e) {
