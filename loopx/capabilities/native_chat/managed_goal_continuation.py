@@ -37,6 +37,26 @@ _NON_EXECUTABLE_SUMMARY_LANES = (
     "current_agent_blocker_items",
     "blocker_items",
 )
+_IDLE_TRIAGE_SKIP_ACTIONS = frozenset({"terminal_no_followup", "monitor_quiet_skip"})
+
+
+def _deliver_idle_material_review_routes(
+    service: Any,
+    actor: dict[str, Any],
+    reply_routes: Sequence[str],
+) -> dict[str, Any] | None:
+    if not reply_routes:
+        return None
+    from ...extensions.lark.managed_inbox_steering import deliver_idle_material_review
+
+    for reply_route in reply_routes:
+        try:
+            delivered = deliver_idle_material_review(service, actor, reply_route)
+        except (OSError, ValueError):
+            continue
+        if delivered is not None:
+            return delivered
+    return None
 
 
 def _should_run_guard(
@@ -128,12 +148,14 @@ def advance_idle_session(service: Any, monitor: Any, actor: dict[str, Any]) -> d
         agent_id=agent,
         allowed_reply_routes=reply_routes,
     )
-    if guard.get("should_run") is not True:
-        return None
     cadence = guard.get("automation_cadence_readback") or {}
     if (cadence.get("eligibility") or {}).get("eligible_now") is False:
         return None
     action = guard.get("effective_action")
+    if guard.get("should_run") is not True:
+        if action in _IDLE_TRIAGE_SKIP_ACTIONS:
+            return _deliver_idle_material_review_routes(service, actor, reply_routes)
+        return None
     if action == "lark_inbox_reply_due":
         if reply_routes:
             from ...extensions.lark.managed_inbox_steering import deliver_idle_mention
@@ -153,6 +175,8 @@ def advance_idle_session(service: Any, monitor: Any, actor: dict[str, Any]) -> d
             allowed_reply_routes=(),
         )
         if guard.get("should_run") is not True:
+            if guard.get("effective_action") in _IDLE_TRIAGE_SKIP_ACTIONS:
+                return _deliver_idle_material_review_routes(service, actor, reply_routes)
             return None
         cadence = guard.get("automation_cadence_readback") or {}
         if (cadence.get("eligibility") or {}).get("eligible_now") is False:
@@ -169,6 +193,9 @@ def advance_idle_session(service: Any, monitor: Any, actor: dict[str, Any]) -> d
         return turn if created else None
     if action != "normal_run":
         return None
+    triaged = _deliver_idle_material_review_routes(service, actor, reply_routes)
+    if triaged is not None:
+        return triaged
     selected = guard.get("selected_todo") or {}
     selected_todo_id = selected.get("todo_id")
     if (

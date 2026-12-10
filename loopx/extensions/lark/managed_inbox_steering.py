@@ -19,7 +19,7 @@ import hashlib
 import json
 import shlex
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -43,12 +43,15 @@ from .event_inbox import (
     is_lark_event_inbox_processed,
     load_lark_event_inbox_config,
 )
+from .group_history_cursor import _parse_create_time_instants
 from .inbox_reply import CommandRunner
 from .private_json import write_private_json_atomic
 from .routed_inbox import resolve_routed_lark_inbox_route
 
 _DELIVERY_BINDING_SCHEMA_VERSION = "lark_managed_steering_delivery_v0"
 _FAILED_TURN_STATUSES = frozenset({"failed", "timed_out", "interrupted"})
+_AUTONOMOUS_TRIAGE_SCHEMA_VERSION = "lark_autonomous_material_triage_v0"
+_AUTONOMOUS_TRIAGE_HISTORY_LIMIT = 500
 
 
 def _enrolled(service: Any, actor: Mapping[str, Any], route: str) -> dict[str, Any]:
@@ -112,6 +115,233 @@ def _idle_mention(item: Mapping[str, Any], route: str) -> bool:
         item.get("addressed_to_bot") is True
         or (item.get("reply_context_verified") is True and item.get("reply_to_bot") is True)
     )
+
+
+def _item_within_max_age(
+    item: Mapping[str, Any],
+    *,
+    now: datetime,
+    max_age_seconds: int,
+) -> bool:
+    if max_age_seconds <= 0:
+        return True
+    cutoff = now.timestamp() - max_age_seconds
+    stamp = item.get("live_mention_received_at_ms")
+    if type(stamp) is int and stamp > 0:
+        return (stamp / 1000.0) >= cutoff
+    parsed = _parse_create_time_instants(
+        item.get("create_time"),
+        item.get("create_time_tz"),
+    )
+    if parsed is None:
+        return False
+    instants, _precision, _verified = parsed
+    return any(instant.timestamp() >= cutoff for instant in instants)
+
+
+def _idle_material_review(
+    item: Mapping[str, Any],
+    route: str,
+    *,
+    now: datetime,
+    max_age_seconds: int,
+) -> bool:
+    if (
+        item.get("route_key", "default") != route
+        or item.get("historical_context_only")
+        or item.get("worker_co_addressed")
+        or item.get("bot_loop_guarded")
+        or item.get("sender_type", "user") != "user"
+        or not item.get("message_id")
+        or _idle_mention(item, route)
+    ):
+        return False
+    content = str(item.get("content") or "").strip()
+    attachments = int(item.get("attachment_count") or 0)
+    if not content and attachments <= 0:
+        return False
+    return _item_within_max_age(item, now=now, max_age_seconds=max_age_seconds)
+
+
+def _material_review_triage_ingress_id(route: str, message_ids: Sequence[str]) -> str:
+    joined = ",".join(sorted(str(mid) for mid in message_ids))
+    source_id = route + "\0" + joined
+    return "triage." + hashlib.sha256(source_id.encode("utf-8")).hexdigest()
+
+
+def _autonomous_triage_state_path(inbox_path: Path) -> Path:
+    return inbox_path / ".state" / "autonomous_triage_delivered.json"
+
+
+def _load_autonomous_triage_delivered(inbox_path: Path) -> list[str]:
+    path = _autonomous_triage_state_path(inbox_path)
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    if (
+        not isinstance(payload, Mapping)
+        or payload.get("schema_version") != _AUTONOMOUS_TRIAGE_SCHEMA_VERSION
+        or not isinstance(payload.get("message_ids"), list)
+    ):
+        return []
+    return [str(mid) for mid in payload["message_ids"] if isinstance(mid, str) and mid]
+
+
+def _record_autonomous_triage_delivered(inbox_path: Path, message_ids: Sequence[str]) -> None:
+    if not message_ids:
+        return
+    path = _autonomous_triage_state_path(inbox_path)
+    try:
+        with exclusive_file_lock(
+            inbox_path / ".state" / "settlement",
+            operation="autonomous_material_triage_delivered",
+        ):
+            existing = _load_autonomous_triage_delivered(inbox_path)
+            merged = list(dict.fromkeys([*existing, *(str(mid) for mid in message_ids)]))
+            if len(merged) > _AUTONOMOUS_TRIAGE_HISTORY_LIMIT:
+                merged = merged[-_AUTONOMOUS_TRIAGE_HISTORY_LIMIT:]
+            write_private_json_atomic(
+                path,
+                {
+                    "schema_version": _AUTONOMOUS_TRIAGE_SCHEMA_VERSION,
+                    "updated_at": datetime.now(timezone.utc).isoformat(),
+                    "message_ids": merged,
+                },
+            )
+    except OSError:
+        return
+
+
+def format_material_review_triage_message(
+    items: Sequence[Mapping[str, Any]],
+    *,
+    route: str,
+    registry_path: Path,
+    runtime_root: Path,
+    goal_id: str,
+    agent_id: str,
+    agent_scoped: bool,
+) -> str:
+    """Build one compact triage prompt for fresh unaddressed group messages."""
+    base = [
+        "loopx",
+        "--registry",
+        str(registry_path.expanduser()),
+        "--runtime-root",
+        str(runtime_root),
+        "lark-inbox",
+    ]
+    scope_args = ["--goal-id", goal_id, *(["--agent-id", agent_id] if agent_scoped else [])]
+    reply_tpl = shlex.join(
+        [*base, "reply", *scope_args, "--message-id", "<message_id>", "--text", "<reply>", "--execute"]
+    )
+    ack_tpl = shlex.join([*base, "ack", *scope_args, "--message-id", "<message_id>", "--execute"])
+    settle_tpl = shlex.join(
+        [
+            *base,
+            "material-review",
+            *scope_args,
+            "--message-id",
+            "<message_id>",
+            "--no-follow-up",
+            "<brief reason>",
+            "--execute",
+        ]
+    )
+    lines = [
+        f"Autonomous ordinary-message triage on bound Inbox route `{route}` ({len(items)} fresh unaddressed message(s)).",
+        "Decide independently for each message whether replying adds concrete value (relevant technical question, planning/proposal needing your input, or actionable Goal alignment) or whether staying silent is better (casual chatter, already answered, or unrelated side discussion).",
+        "Your final response in this turn is NOT auto-posted to the group—staying silent is the default unless you explicitly run the reply command below.",
+        f"- Reply when valuable: `{reply_tpl}` followed by `{ack_tpl}`",
+        f"- Settle silently when no reply is needed: `{settle_tpl}`",
+        "",
+        "Messages:",
+    ]
+    for item in items:
+        mid = str(item.get("message_id") or "")
+        ctime = str(item.get("create_time") or "").strip()
+        attachments = int(item.get("attachment_count") or 0)
+        content = " ".join(str(item.get("content") or "").split())[:600]
+        meta = f"message_id=`{mid}`"
+        if ctime:
+            meta += f" time=`{ctime}`"
+        if attachments > 0:
+            meta += f" attachments={attachments}"
+        lines.append(f"- [{meta}] {content or '(attachment only)'}")
+    return "\n".join(lines)
+
+
+def deliver_idle_material_review(
+    service: Any,
+    actor: Mapping[str, Any],
+    route: str,
+    *,
+    now: datetime | None = None,
+) -> dict[str, Any] | None:
+    """Batch fresh unaddressed group messages into one opt-in autonomous triage Turn."""
+    sid = str(actor["session_id"])
+    current = _enrolled(service, actor, route)
+    if current.get("active_turn_id") or service.store.queued_turns(sid):
+        return None
+    resolved = _resolve_route_inbox(service, actor, route)
+    if resolved is None:
+        return None
+    registry, runtime, goal, project, ref = resolved
+    source = load_lark_event_inbox_config(project=project, config_path=ref)
+    material_cfg = source.get("material_review")
+    if not isinstance(material_cfg, Mapping) or material_cfg.get("enabled") is not True:
+        return None
+    if material_cfg.get("autonomous_reply") is not True:
+        return None
+    inbox_path = source.get("inbox_path")
+    if not isinstance(inbox_path, Path):
+        return None
+    _resolve_lark_activation("drain", runtime_root_arg=str(runtime))
+    rows = inspect_lark_event_inbox(project=project, config_path=ref, limit=0)["items"]
+    reference_now = now if now is not None else datetime.now(timezone.utc)
+    max_age = int(material_cfg.get("autonomous_reply_max_age_seconds", 1800))
+    batch_limit = int(material_cfg.get("autonomous_reply_batch_limit", 8))
+    delivered_ids = set(_load_autonomous_triage_delivered(inbox_path))
+    eligible = [
+        item
+        for item in rows
+        if _idle_material_review(item, route, now=reference_now, max_age_seconds=max_age)
+        and str(item["message_id"]) not in delivered_ids
+    ]
+    if not eligible:
+        return None
+    batch = eligible[-batch_limit:]
+    batch_ids = [str(item["message_id"]) for item in batch]
+    ingress = _material_review_triage_ingress_id(route, batch_ids)
+    if service.store.turn_for_client(sid, ingress) is not None:
+        return None
+    current = _enrolled(service, actor, route)
+    if current.get("active_turn_id") or service.store.queued_turns(sid):
+        return None
+    service.admit(service._request(sid, str(actor["agent_id"]), "inbox-triage"))
+    agent_scoped = _agent_scoped_inbox(goal, str(actor["agent_id"]))
+    message = format_material_review_triage_message(
+        batch,
+        route=route,
+        registry_path=registry,
+        runtime_root=runtime,
+        goal_id=str(actor["goal_id"]),
+        agent_id=str(actor["agent_id"]),
+        agent_scoped=agent_scoped,
+    )
+    turn, created = service.controller.enqueue_turn(
+        session_id=sid,
+        client_turn_id=ingress,
+        message=message,
+        work_dir=Path(str(actor["workspace_path"])),
+        objective="Autonomously triage fresh ordinary group messages on the bound Inbox route.",
+        origin="lark",
+    )
+    if created:
+        _record_autonomous_triage_delivered(inbox_path, batch_ids)
+        return turn
+    return None
 
 
 def _agent_scoped_inbox(goal: Mapping[str, Any], agent_id: str) -> bool:

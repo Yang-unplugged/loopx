@@ -229,6 +229,42 @@ def load_lark_event_inbox_config(
         raise ValueError(
             "lark inbox material_review requires configured_chat_all capture"
         )
+    raw_autonomous_reply = material_review_payload.get("autonomous_reply", False)
+    if not isinstance(raw_autonomous_reply, bool):
+        raise ValueError("lark inbox material_review autonomous_reply must be a boolean")
+    autonomous_reply = raw_autonomous_reply
+    if autonomous_reply and not material_review_enabled:
+        raise ValueError(
+            "lark inbox material_review autonomous_reply requires material_review enabled"
+        )
+    if autonomous_reply and not reply_enabled:
+        raise ValueError(
+            "lark inbox material_review autonomous_reply requires enabled reply"
+        )
+    autonomous_reply_max_age_seconds = material_review_payload.get(
+        "autonomous_reply_max_age_seconds",
+        1800,
+    )
+    if (
+        isinstance(autonomous_reply_max_age_seconds, bool)
+        or not isinstance(autonomous_reply_max_age_seconds, int)
+        or not 0 <= autonomous_reply_max_age_seconds <= 86400
+    ):
+        raise ValueError(
+            "lark inbox material_review autonomous_reply_max_age_seconds is invalid"
+        )
+    autonomous_reply_batch_limit = material_review_payload.get(
+        "autonomous_reply_batch_limit",
+        8,
+    )
+    if (
+        isinstance(autonomous_reply_batch_limit, bool)
+        or not isinstance(autonomous_reply_batch_limit, int)
+        or not 1 <= autonomous_reply_batch_limit <= 20
+    ):
+        raise ValueError(
+            "lark inbox material_review autonomous_reply_batch_limit is invalid"
+        )
     return {
         "enabled": enabled,
         "configured": True,
@@ -253,6 +289,9 @@ def load_lark_event_inbox_config(
         "material_review": {
             "enabled": material_review_enabled,
             "drain_limit": material_review_drain_limit,
+            "autonomous_reply": autonomous_reply,
+            "autonomous_reply_max_age_seconds": autonomous_reply_max_age_seconds,
+            "autonomous_reply_batch_limit": autonomous_reply_batch_limit,
         },
     }
 

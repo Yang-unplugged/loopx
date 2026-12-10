@@ -349,3 +349,95 @@ def test_acquire_steward_task_lease_recovers_from_historical_identity_mismatch(m
             claim_args=None,
         )
     assert active_keys == ["managed-session.advancement.abc"]
+
+
+def test_advance_idle_session_prioritizes_mentions_over_autonomous_triage_and_respects_gates(
+    monkeypatch,
+):
+    from loopx.extensions.lark import managed_inbox_steering
+
+    actor = {
+        "schema_version": "loopx_managed_session_actor_v0",
+        "goal_id": "example",
+        "agent_id": "worker",
+        "session_id": "original",
+    }
+    todo = {
+        "todo_id": "todo_goal",
+        "claimed_by": "worker",
+        "task_class": "advancement_task",
+        "status": "open",
+        "priority": "P0",
+        "updated_at": "2030-01-01",
+    }
+    service, monitor = Mock(), Mock()
+    service.controller.registry_path = None
+    service.store.load_session.return_value = {
+        "continue_goal": True,
+        "continuation_reply_route": "group_a",
+    }
+    service.store.turn_for_client.return_value = None
+    monitor.todos.return_value = [todo]
+    service.submit.return_value = ({"turn_id": "goal-turn"}, True)
+
+    triage_calls: list[str] = []
+    monkeypatch.setattr(
+        managed_inbox_steering,
+        "deliver_idle_mention",
+        lambda _svc, _act, _route: {"turn_id": "mention-turn", "origin": "lark"},
+    )
+    monkeypatch.setattr(
+        managed_inbox_steering,
+        "deliver_idle_material_review",
+        lambda _svc, _act, route: triage_calls.append(route) or {"turn_id": "triage-turn", "origin": "lark"},
+    )
+
+    # 1. Direct @mention always preempts ordinary triage.
+    monkeypatch.setattr(
+        continuation,
+        "native_command",
+        lambda *_a, **_kw: {"should_run": True, "effective_action": "lark_inbox_reply_due"},
+    )
+    assert continuation.advance_idle_session(service, monitor, actor) == {
+        "turn_id": "mention-turn",
+        "origin": "lark",
+    }
+    assert triage_calls == []
+
+    # 2. On normal_run without pending @mentions, opted-in triage runs before Todo advancement.
+    monkeypatch.setattr(
+        continuation,
+        "native_command",
+        lambda *_a, **_kw: {"should_run": True, "effective_action": "normal_run", "selected_todo": todo},
+    )
+    assert continuation.advance_idle_session(service, monitor, actor) == {
+        "turn_id": "triage-turn",
+        "origin": "lark",
+    }
+    assert triage_calls == ["group_a"]
+    service.submit.assert_not_called()
+
+    # 3. When all Todos are done (terminal_no_followup), idle triage still wakes the session.
+    monkeypatch.setattr(
+        continuation,
+        "native_command",
+        lambda *_a, **_kw: {"should_run": False, "effective_action": "terminal_no_followup"},
+    )
+    assert continuation.advance_idle_session(service, monitor, actor) == {
+        "turn_id": "triage-turn",
+        "origin": "lark",
+    }
+
+    # 4. Quota skip and cadence ineligibility still block autonomous triage.
+    triage_calls.clear()
+    for blocked_guard in (
+        {"should_run": False, "effective_action": "quota_skip"},
+        {
+            "should_run": False,
+            "effective_action": "terminal_no_followup",
+            "automation_cadence_readback": {"eligibility": {"eligible_now": False}},
+        },
+    ):
+        monkeypatch.setattr(continuation, "native_command", lambda *_a, _g=blocked_guard, **_kw: _g)
+        assert continuation.advance_idle_session(service, monitor, actor) is None
+    assert triage_calls == []
